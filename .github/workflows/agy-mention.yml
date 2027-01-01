@@ -1,0 +1,268 @@
+name: Antigravity (@agy) Assistant
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: agy-mention-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  agy:
+    name: Run local Antigravity CLI on @agy mention
+    # Restricted to the repository owner because this job runs on your personal self-hosted machine.
+    if: >-
+      github.event.comment.user.type != 'Bot' &&
+      github.actor != 'github-actions[bot]' &&
+      github.event.comment.user.login == github.repository_owner &&
+      contains(github.event.comment.body, '@agy')
+    runs-on: self-hosted
+    timeout-minutes: 20
+
+    steps:
+      - name: Verify @agy word-boundary trigger
+        id: check
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if printf '%s' "$COMMENT_BODY" | grep -Eiq '(^|[^[:alnum:]_])@agy([^[:alnum:]_-]|$)'; then
+            echo "triggered=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "triggered=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify local tools and Antigravity CLI login
+        if: steps.check.outputs.triggered == 'true'
+        run: |
+          for dir in "$HOME/.local/bin" "$HOME/.antigravity/bin" "$HOME/.gemini/bin" "$HOME/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+              export PATH="$dir:$PATH"
+            fi
+          done
+
+          if ! command -v agy >/dev/null 2>&1; then
+            echo "::error::Antigravity CLI (agy) not found on PATH. Install it locally via: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            exit 1
+          fi
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::GitHub CLI (gh) not found on PATH. Install gh on your self-hosted runner."
+            exit 1
+          fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::error::python3 not found on PATH. Install Python 3 on your self-hosted runner."
+            exit 1
+          fi
+
+          agy --version
+          if ! agy login --status; then
+            echo "::error::Antigravity CLI is not signed in on this runner. Run 'agy login' locally (and ensure your OS keyring/keychain is unlocked for the runner user)."
+            exit 1
+          fi
+
+      - name: Acknowledge comment with reaction
+        if: steps.check.outputs.triggered == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
+            gh api "repos/${REPO}/pulls/comments/${COMMENT_ID}/reactions" -f content=eyes >/dev/null || true
+          else
+            gh api "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" -f content=eyes >/dev/null || true
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.triggered == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout PR branch when triggered on a same-repo pull request
+        id: pr_info
+        if: >-
+          steps.check.outputs.triggered == 'true' &&
+          (github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request != null)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          IS_FORK=$(gh pr view "$PR_NUMBER" --json isCrossRepository -q .isCrossRepository)
+          if [ "$IS_FORK" = "true" ]; then
+            echo "::error::Refusing to run on a cross-repository fork PR on a personal self-hosted runner."
+            exit 1
+          fi
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --json headRefName -q .headRefName)
+          echo "head_ref=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+          gh pr checkout "$PR_NUMBER"
+
+      - name: Configure repo-local Git identity
+        if: steps.check.outputs.triggered == 'true'
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run Antigravity CLI in headless mode
+        id: agy
+        if: steps.check.outputs.triggered == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGY_MODEL: ${{ vars.AGY_MODEL }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ITEM_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          IS_PR: ${{ github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request != null }}
+          ITEM_TITLE: ${{ github.event.pull_request.title || github.event.issue.title }}
+          ITEM_BODY: ${{ github.event.pull_request.body || github.event.issue.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REVIEW_PATH: ${{ github.event.comment.path }}
+          REVIEW_LINE: ${{ github.event.comment.line || github.event.comment.original_line }}
+          REVIEW_DIFF_HUNK: ${{ github.event.comment.diff_hunk }}
+        run: |
+          set -euo pipefail
+
+          PROMPT_FILE=$(mktemp)
+          trap 'rm -f "$PROMPT_FILE"' EXIT
+          RESPONSE_FILE="${RUNNER_TEMP}/agy-response.md"
+
+          python3 - <<'PY' > "$PROMPT_FILE"
+          import os
+
+          is_pr = os.environ.get("IS_PR", "false").lower() == "true"
+          kind = "Pull Request" if is_pr else "Issue"
+          item_number = os.environ["ITEM_NUMBER"]
+          review_path = os.environ.get("REVIEW_PATH", "")
+          review_line = os.environ.get("REVIEW_LINE", "")
+          review_hunk = os.environ.get("REVIEW_DIFF_HUNK", "")
+
+          sections = [
+              f"You were tagged with @agy on {kind} #{item_number} in `{os.environ['REPO']}` by @{os.environ['COMMENT_AUTHOR']}.",
+              f"## {kind} Title\n{os.environ.get('ITEM_TITLE', '')}",
+              f"## {kind} Description\n{os.environ.get('ITEM_BODY', '') or '(empty)'}",
+          ]
+
+          if review_path:
+              sections.append(
+                  f"## Inline Review Context\nFile: `{review_path}` (line {review_line})\n```diff\n{review_hunk}\n```"
+              )
+
+          sections.append(
+              f"## Request from @{os.environ['COMMENT_AUTHOR']}\n{os.environ.get('COMMENT_BODY', '')}"
+          )
+
+          sections.append(
+              "## Instructions\n"
+              "- Follow the user's request above carefully using the checked-out repository.\n"
+              "- If asked to review, explain, or investigate: do not modify tracked files; output a clear, concise Markdown response.\n"
+              "- If asked to implement changes or fix a bug:\n"
+              "  1. Make minimal, focused edits and run the test suite (`node --test tests/*.test.mjs`).\n"
+              "  2. If this is a Pull Request, commit your changes locally on the current checked-out PR branch (the workflow will push new commits automatically).\n"
+              f"  3. If this is an Issue, create and switch to a new branch (e.g. `agy/issue-{item_number}`) and commit your changes locally (the workflow will push the branch and open a PR automatically).\n"
+              "  4. Summarize what you changed and the test results in your final response.\n"
+              "- Never print secrets or tokens."
+          )
+
+          print("\n\n".join(sections))
+          PY
+
+          # Run inside the OS terminal sandbox in auto mode (safer than --dangerously-skip-permissions on a personal machine).
+          ARGS=(-p "$(cat "$PROMPT_FILE")" --output-format text --mode=auto --sandbox)
+          if [ -n "$AGY_MODEL" ]; then
+            ARGS+=(--model "$AGY_MODEL")
+          fi
+
+          agy "${ARGS[@]}" > "$RESPONSE_FILE"
+
+      - name: Push committed changes or open PR (if agy created commits)
+        id: publish
+        if: steps.agy.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PR: ${{ github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request != null }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_HEAD_REF: ${{ steps.pr_info.outputs.head_ref }}
+          ITEM_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+
+          if [ "$IS_PR" = "true" ]; then
+            if [ -n "$PR_HEAD_REF" ] && [ "$(git rev-list --count "origin/${PR_HEAD_REF}..HEAD")" -gt 0 ]; then
+              git push origin "HEAD:${PR_HEAD_REF}"
+              echo "pushed_branch=${PR_HEAD_REF}" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if [ "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ] && [ "$CURRENT_BRANCH" != "HEAD" ] && [ "$(git rev-list --count "origin/${DEFAULT_BRANCH}..HEAD")" -gt 0 ]; then
+              git push -u origin "$CURRENT_BRANCH"
+              echo "pushed_branch=${CURRENT_BRANCH}" >> "$GITHUB_OUTPUT"
+              PR_URL=$(gh pr list --head "$CURRENT_BRANCH" --json url -q '.[0].url' || true)
+              if [ -z "$PR_URL" ]; then
+                PR_URL=$(gh pr create --base "$DEFAULT_BRANCH" --head "$CURRENT_BRANCH" --fill --body "Closes #${ITEM_NUMBER}")
+              fi
+              echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Post response comment
+        if: always() && steps.check.outputs.triggered == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ITEM_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPLY_TO_ID: ${{ github.event.comment.in_reply_to_id || github.event.comment.id }}
+          AGY_OUTCOME: ${{ steps.agy.outcome }}
+          PUSHED_BRANCH: ${{ steps.publish.outputs.pushed_branch }}
+          PR_URL: ${{ steps.publish.outputs.pr_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          RESPONSE_FILE="${RUNNER_TEMP}/agy-response.md"
+          BODY_FILE="${RUNNER_TEMP}/gh-comment.md"
+
+          if [ "$AGY_OUTCOME" = "success" ] && [ -s "$RESPONSE_FILE" ]; then
+            python3 - <<'PY' > "$BODY_FILE"
+          import os, pathlib
+
+          text = pathlib.Path(os.environ["RUNNER_TEMP"], "agy-response.md").read_text(encoding="utf-8").strip()
+          max_len = 60000
+          if len(text) > max_len:
+              text = text[:max_len] + "\n\n_(output truncated)_"
+
+          extras = []
+          pr_url = os.environ.get("PR_URL", "")
+          pushed = os.environ.get("PUSHED_BRANCH", "")
+          if pr_url:
+              extras.append(f"**Pull request:** {pr_url}")
+          elif pushed:
+              extras.append(f"**Pushed updates to branch:** `{pushed}`")
+
+          suffix = ("\n\n" + "\n".join(extras)) if extras else ""
+          footer = f"\n\n---\n_Generated by local Antigravity CLI (`agy`) • [Workflow run]({os.environ['RUN_URL']})_"
+          print(text + suffix + footer)
+          PY
+          else
+            cat <<EOF > "$BODY_FILE"
+          Local Antigravity CLI (\`agy\`) could not complete this request (status: \`${AGY_OUTCOME}\`).
+          Check the [workflow logs](${RUN_URL}) for details (make sure \`agy\` is installed and signed in via \`agy login\` on your self-hosted runner).
+          EOF
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
+            gh api "repos/${REPO}/pulls/${ITEM_NUMBER}/comments/${REPLY_TO_ID}/replies" \
+              -F "body=@${BODY_FILE}" >/dev/null
+          else
+            gh issue comment "$ITEM_NUMBER" --body-file "$BODY_FILE"
+          fi
