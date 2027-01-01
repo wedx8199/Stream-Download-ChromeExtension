@@ -1,0 +1,3 @@
+{
+  "install": "if ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zip unzip; fi && node --version && node --test tests/*.test.mjs"
+}
